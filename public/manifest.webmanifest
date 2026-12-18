@@ -1,0 +1,25 @@
+{
+  "name": "花小阅 - 离线扫码阅卷",
+  "short_name": "花小阅",
+  "description": "轻量离线手机扫码答题卡阅卷工具，支持1-50题自定义排版、极速连扫改卷与学情统计",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f8fafc",
+  "theme_color": "#2563eb",
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
