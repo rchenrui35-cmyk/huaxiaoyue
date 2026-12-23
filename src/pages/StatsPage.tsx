@@ -4,7 +4,9 @@ import {
   exportExamCsv,
   getExamFullScore,
   getExamSpec,
+  getRosterDisplayName,
   parseRosterText,
+  resolveRecordClassId,
   uid,
   type ClassRoster,
   type Exam,
@@ -38,6 +40,7 @@ export const StatsPage: React.FC<StatsPageProps> = ({
 }) => {
   const [subTab, setSubTab] = useState<'stats' | 'rosters'>('stats')
   const [sortByWrong, setSortByWrong] = useState(true)
+  const [classFilter, setClassFilter] = useState<string>('__ALL__')
   const [lanUrls, setLanUrls] = useState<string[]>([])
   const [showLan, setShowLan] = useState(false)
 
@@ -59,7 +62,11 @@ export const StatsPage: React.FC<StatsPageProps> = ({
     [exams, activeExamId],
   )
 
-  const examRecords = useMemo(
+  useEffect(() => {
+    setClassFilter('__ALL__')
+  }, [activeExam?.id])
+
+  const allExamRecords = useMemo(
     () =>
       activeExam
         ? records.filter((r) => r.examId === activeExam.id).sort((a, b) => a.seat - b.seat)
@@ -67,10 +74,51 @@ export const StatsPage: React.FC<StatsPageProps> = ({
     [records, activeExam],
   )
 
-  const activeRoster = useMemo(
-    () => rosters.find((r) => r.id === activeExam?.rosterId),
-    [rosters, activeExam],
-  )
+  const classGroups = useMemo(() => {
+    if (!activeExam) return []
+    const full = getExamFullScore(activeExam)
+    const map = new Map<string, ScanRecord[]>()
+    for (const r of allExamRecords) {
+      const cid = resolveRecordClassId(r, activeExam)
+      const list = map.get(cid)
+      if (list) list.push(r)
+      else map.set(cid, [r])
+    }
+    return Array.from(map.entries())
+      .map(([id, recs]) => {
+        const scores = recs.map((x) => x.score)
+        const avg = Math.round((scores.reduce((a, b) => a + b, 0) / scores.length) * 10) / 10
+        const max = Math.max(...scores)
+        const passCnt = scores.filter((s) => (full > 0 ? s / full >= 0.6 : false)).length
+        const goodCnt = scores.filter((s) => (full > 0 ? s / full >= 0.85 : false)).length
+        return {
+          id,
+          name: getRosterDisplayName(id, rosters),
+          records: recs,
+          count: recs.length,
+          avg,
+          max,
+          passRate: Math.round((passCnt / recs.length) * 100),
+          goodRate: Math.round((goodCnt / recs.length) * 100),
+        }
+      })
+      .sort((a, b) => {
+        if (!a.id && b.id) return 1
+        if (a.id && !b.id) return -1
+        return a.name.localeCompare(b.name, 'zh-CN')
+      })
+  }, [activeExam, allExamRecords, rosters])
+
+  const examRecords = useMemo(() => {
+    if (classFilter === '__ALL__') {
+      return [...allExamRecords].sort((a, b) => {
+        const ca = getRosterDisplayName(resolveRecordClassId(a, activeExam), rosters)
+        const cb = getRosterDisplayName(resolveRecordClassId(b, activeExam), rosters)
+        return ca.localeCompare(cb, 'zh-CN') || a.seat - b.seat
+      })
+    }
+    return allExamRecords.filter((r) => resolveRecordClassId(r, activeExam) === classFilter)
+  }, [allExamRecords, classFilter, activeExam, rosters])
 
   const summary = useMemo(() => {
     if (!activeExam || examRecords.length === 0) {
@@ -215,11 +263,42 @@ export const StatsPage: React.FC<StatsPageProps> = ({
                   <button
                     className="btn btn-primary"
                     disabled={examRecords.length === 0}
-                    onClick={() => exportExamCsv(activeExam, examRecords, activeRoster)}
+                    onClick={() =>
+                      exportExamCsv(
+                        activeExam,
+                        examRecords,
+                        rosters,
+                        classFilter === '__ALL__'
+                          ? classGroups.length > 1
+                            ? '全部班级'
+                            : undefined
+                          : getRosterDisplayName(classFilter, rosters),
+                      )
+                    }
                   >
                     ⬇ 导出 Excel
                   </button>
                 </div>
+
+                {classGroups.length > 0 && (
+                  <div className="field" style={{ marginTop: 10 }}>
+                    <span className="field-label">查看班级范围</span>
+                    <select
+                      className="select"
+                      value={classFilter}
+                      onChange={(e) => setClassFilter(e.target.value)}
+                    >
+                      <option value="__ALL__">
+                        全部班级汇总（共 {allExamRecords.length} 人）
+                      </option>
+                      {classGroups.map((g) => (
+                        <option key={g.id || '__none__'} value={g.id}>
+                          {g.name}（{g.count} 人）
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
 
                 <div className="kpi-grid" style={{ marginTop: 12 }}>
                   <div className="kpi-box">
@@ -289,6 +368,56 @@ export const StatsPage: React.FC<StatsPageProps> = ({
                   </div>
                 )}
               </div>
+
+              {classFilter === '__ALL__' && classGroups.length >= 2 && (
+                <div className="card">
+                  <div className="card-title">
+                    <span>各班成绩对比</span>
+                    <span className="muted">点击某班可筛选查看详情</span>
+                  </div>
+                  <div style={{ overflowX: 'auto' }}>
+                    <table
+                      style={{
+                        width: '100%',
+                        borderCollapse: 'collapse',
+                        fontSize: 13,
+                      }}
+                    >
+                      <thead>
+                        <tr style={{ borderBottom: '1px solid var(--border)', textAlign: 'left' }}>
+                          <th style={{ padding: '6px 4px' }}>班级</th>
+                          <th style={{ padding: '6px 4px' }}>人数</th>
+                          <th style={{ padding: '6px 4px' }}>均分</th>
+                          <th style={{ padding: '6px 4px' }}>最高</th>
+                          <th style={{ padding: '6px 4px' }}>及格率</th>
+                          <th style={{ padding: '6px 4px', textAlign: 'right' }}>优秀率</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {classGroups.map((g) => (
+                          <tr
+                            key={g.id || '__none__'}
+                            style={{
+                              borderBottom: '1px solid var(--surface-alt)',
+                              cursor: 'pointer',
+                            }}
+                            onClick={() => setClassFilter(g.id)}
+                          >
+                            <td style={{ padding: '7px 4px', fontWeight: 700 }}>{g.name}</td>
+                            <td style={{ padding: '7px 4px' }}>{g.count}</td>
+                            <td style={{ padding: '7px 4px', fontWeight: 700, color: 'var(--primary)' }}>
+                              {g.avg}
+                            </td>
+                            <td style={{ padding: '7px 4px' }}>{g.max}</td>
+                            <td style={{ padding: '7px 4px' }}>{g.passRate}%</td>
+                            <td style={{ padding: '7px 4px', textAlign: 'right' }}>{g.goodRate}%</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
 
               {examRecords.length > 0 && (
                 <>
@@ -361,7 +490,13 @@ export const StatsPage: React.FC<StatsPageProps> = ({
 
                   <div className="card">
                     <div className="card-title">
-                      <span>成绩排名表（按座号）</span>
+                      <span>
+                        成绩明细表（
+                        {classFilter === '__ALL__'
+                          ? '全部班级'
+                          : getRosterDisplayName(classFilter, rosters)}
+                        ）
+                      </span>
                       <span className="muted">共 {examRecords.length} 人</span>
                     </div>
                     <div style={{ overflowX: 'auto' }}>
@@ -374,6 +509,9 @@ export const StatsPage: React.FC<StatsPageProps> = ({
                       >
                         <thead>
                           <tr style={{ borderBottom: '1px solid var(--border)', textAlign: 'left' }}>
+                            {classFilter === '__ALL__' && classGroups.length >= 2 && (
+                              <th style={{ padding: '6px 4px' }}>班级</th>
+                            )}
                             <th style={{ padding: '6px 4px' }}>座号</th>
                             <th style={{ padding: '6px 4px' }}>姓名</th>
                             <th style={{ padding: '6px 4px' }}>答对</th>
@@ -381,29 +519,39 @@ export const StatsPage: React.FC<StatsPageProps> = ({
                           </tr>
                         </thead>
                         <tbody>
-                          {examRecords.map((r) => (
-                            <tr key={r.id} style={{ borderBottom: '1px solid var(--surface-alt)' }}>
-                              <td style={{ padding: '7px 4px', fontWeight: 600 }}>
-                                {String(r.seat).padStart(2, '0')}
-                              </td>
-                              <td style={{ padding: '7px 4px' }}>
-                                {activeRoster?.students[r.seat] || '-'}
-                              </td>
-                              <td style={{ padding: '7px 4px' }}>
-                                {r.correctCount}/{activeExam.numQ}
-                              </td>
-                              <td
-                                style={{
-                                  padding: '7px 4px',
-                                  textAlign: 'right',
-                                  fontWeight: 700,
-                                  color: 'var(--primary)',
-                                }}
-                              >
-                                {r.score}
-                              </td>
-                            </tr>
-                          ))}
+                          {examRecords.map((r) => {
+                            const cid = resolveRecordClassId(r, activeExam)
+                            const rRoster = rosters.find((x) => x.id === cid)
+                            const rClassName = getRosterDisplayName(cid, rosters)
+                            return (
+                              <tr key={r.id} style={{ borderBottom: '1px solid var(--surface-alt)' }}>
+                                {classFilter === '__ALL__' && classGroups.length >= 2 && (
+                                  <td style={{ padding: '7px 4px', fontSize: 12 }} className="muted">
+                                    {rClassName}
+                                  </td>
+                                )}
+                                <td style={{ padding: '7px 4px', fontWeight: 600 }}>
+                                  {String(r.seat).padStart(2, '0')}
+                                </td>
+                                <td style={{ padding: '7px 4px' }}>
+                                  {rRoster?.students[r.seat] || '-'}
+                                </td>
+                                <td style={{ padding: '7px 4px' }}>
+                                  {r.correctCount}/{activeExam.numQ}
+                                </td>
+                                <td
+                                  style={{
+                                    padding: '7px 4px',
+                                    textAlign: 'right',
+                                    fontWeight: 700,
+                                    color: 'var(--primary)',
+                                  }}
+                                >
+                                  {r.score}
+                                </td>
+                              </tr>
+                            )
+                          })}
                         </tbody>
                       </table>
                     </div>

@@ -72,10 +72,16 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
     let rafId = 0
     let timerId = 0
 
-    let recentSigs: { sig: string; ts: number }[] = []
     let lockedSig = ''
     let missCount = 0
     let seenResetTrigger = resetLockTriggerRef.current
+    let steadyState: {
+      sig: string
+      firstTs: number
+      lastTs: number
+      count: number
+      lastCorners: [{ x: number; y: number }, { x: number; y: number }, { x: number; y: number }, { x: number; y: number }]
+    } | null = null
 
     async function startCamera() {
       if (!navigator.mediaDevices?.getUserMedia) {
@@ -86,8 +92,8 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
         const stream = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { ideal: 'environment' },
-            width: { ideal: 1280 },
-            height: { ideal: 960 },
+            width: { ideal: 1600 },
+            height: { ideal: 1200 },
             frameRate: { ideal: 30 },
           },
           audio: false,
@@ -98,9 +104,18 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
         }
         streamRef.current = stream
         const track = stream.getVideoTracks()[0]
-        const caps = track?.getCapabilities?.() as MediaTrackCapabilities & { torch?: boolean } | undefined
+        const caps = track?.getCapabilities?.() as
+          | (MediaTrackCapabilities & { torch?: boolean; focusMode?: string[] })
+          | undefined
         if (caps?.torch) {
           setTorchSupported(true)
+        }
+        if (caps?.focusMode?.includes('continuous')) {
+          track
+            .applyConstraints({
+              advanced: [{ focusMode: 'continuous' } as unknown as MediaTrackConstraintSet],
+            })
+            .catch(() => {})
         }
         const video = videoRef.current
         if (video) {
@@ -114,7 +129,12 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
       }
     }
 
-    function drawOverlay(res: OmrResult | null, procW: number, procH: number) {
+    function drawOverlay(
+      res: OmrResult | null,
+      procW: number,
+      procH: number,
+      phase: 'searching' | 'aligning' | 'locked' = 'searching',
+    ) {
       const canvas = overlayRef.current
       if (!canvas) return
       const rect = canvas.getBoundingClientRect()
@@ -152,15 +172,20 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
       })
 
       const pts = res.corners.map(mapPt)
-      ctx.strokeStyle = res.needsReview ? '#f59e0b' : '#10b981'
-      ctx.lineWidth = 3 * dpr
+      ctx.strokeStyle =
+        phase === 'aligning' ? '#38bdf8' : res.needsReview ? '#f59e0b' : '#10b981'
+      ctx.lineWidth = (phase === 'aligning' ? 2.5 : 3) * dpr
       ctx.beginPath()
       ctx.moveTo(pts[0].x, pts[0].y)
       for (let i = 1; i < 4; i++) ctx.lineTo(pts[i].x, pts[i].y)
       ctx.closePath()
       ctx.stroke()
 
-      // 绘制 AR 气泡反馈（支持 2/4/5 选项）
+      if (phase === 'aligning') {
+        return
+      }
+
+      // 绘制 AR 气泡反馈（支持 2/4/5 选项；浅涂已识别按正常对错标记）
       const key = answerKeyRef.current
       if (res.questions) {
         for (const q of res.questions) {
@@ -180,7 +205,7 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
             continue
           }
 
-          if (q.status !== 'ok') {
+          if (q.status === 'blank' || q.status === 'multi') {
             const anchor = q.centerPx[0] ? mapPt(q.centerPx[0]) : null
             if (anchor) {
               ctx.strokeStyle = '#f59e0b'
@@ -215,13 +240,16 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
       if (resetLockTriggerRef.current !== seenResetTrigger) {
         seenResetTrigger = resetLockTriggerRef.current
         lockedSig = ''
-        recentSigs = []
+        steadyState = null
         missCount = 0
       }
 
       const video = videoRef.current
       if (!video || video.readyState < 2 || pausedRef.current) {
-        if (pausedRef.current) drawOverlay(null, 0, 0)
+        if (pausedRef.current) {
+          steadyState = null
+          drawOverlay(null, 0, 0, 'searching')
+        }
         scheduleLoop()
         return
       }
@@ -252,45 +280,96 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
       const rgba = { data: imgData.data, width: pw, height: ph }
 
       const res = recognizeCard(rgba, expectedSpecRef.current)
-      drawOverlay(res, pw, ph)
-
       const now = Date.now()
-      recentSigs = recentSigs.filter((e) => now - e.ts <= 600)
 
-      if (!res.ok) {
+      if (!res.ok || !res.corners) {
         missCount++
+        steadyState = null
         if (missCount >= 3) {
           lockedSig = ''
         }
+        drawOverlay(null, 0, 0, 'searching')
         setHint(res.reason || '请将答题卡四角黑块完整放入画面中')
       } else {
         missCount = 0
+        const corners = res.corners
+        const quadArea =
+          Math.abs(
+            corners[0].x * corners[1].y -
+              corners[1].x * corners[0].y +
+              (corners[1].x * corners[2].y - corners[2].x * corners[1].y) +
+              (corners[2].x * corners[3].y - corners[3].x * corners[2].y) +
+              (corners[3].x * corners[0].y - corners[0].x * corners[3].y),
+          ) * 0.5
+        const areaOk = quadArea >= pw * ph * 0.14
+        const marginOk = corners.every((c) => c.x >= 4 && c.x <= pw - 5 && c.y >= 4 && c.y <= ph - 5)
+
         const answersStr = (res.questions ?? []).map((q) => q.answer || '_').join('')
         const specSig = res.spec
           ? `${res.spec.choiceCount}-${res.spec.judgeCount}-${res.spec.matchCount}`
           : String(res.numQ)
         const sig = `${specSig}|${res.seat?.seat ?? 'x'}|${answersStr}`
-        recentSigs.push({ sig, ts: now })
 
         const expSpec = expectedSpecRef.current
         const expTotal = getTotalQuestions(expSpec)
         const specMatches = res.spec ? specEquals(res.spec, expSpec) : res.numQ === expTotal
-        const isCleanHit = !res.needsReview && specMatches
-        const matchCount = recentSigs.filter((e) => e.sig === sig).length
 
-        setHint(
-          !specMatches
-            ? `检测到 ${res.numQ} 题卡（当前考试为 ${expTotal} 题）`
-            : '已对准，极速识别中…',
-        )
+        if (sig === lockedSig) {
+          drawOverlay(res, pw, ph, 'locked')
+          setHint('当前卡已识别，请换下一张答题卡')
+        } else if (!areaOk || !marginOk) {
+          steadyState = null
+          drawOverlay(res, pw, ph, 'aligning')
+          setHint('请将答题卡放正并尽量占满引导框')
+        } else {
+          const moveLimit = Math.max(10, Math.min(pw, ph) * 0.022)
+          let maxMove = Infinity
+          if (steadyState && now - steadyState.lastTs <= 350 && steadyState.sig === sig) {
+            maxMove = Math.max(
+              ...corners.map((c, i) =>
+                Math.hypot(c.x - steadyState!.lastCorners[i].x, c.y - steadyState!.lastCorners[i].y),
+              ),
+            )
+          }
 
-        if (sig !== lockedSig && (isCleanHit || matchCount >= 2)) {
-          lockedSig = sig
-          recentSigs = []
-          const thumbnail = res.homography
-            ? warpRgbaToDataUrl(rgba, res.homography, res.spec ?? res.numQ, 300)
-            : ''
-          onCaptureRef.current({ result: res, thumbnail })
+          if (steadyState && maxMove <= moveLimit) {
+            steadyState.count++
+            steadyState.lastTs = now
+            steadyState.lastCorners = corners
+          } else {
+            steadyState = {
+              sig,
+              firstTs: now,
+              lastTs: now,
+              count: 1,
+              lastCorners: corners,
+            }
+          }
+
+          const requiredFrames = !res.needsReview && specMatches ? 3 : 3
+          const requiredMs = !res.needsReview && specMatches ? 200 : 280
+          const isSteadyLocked =
+            steadyState.count >= requiredFrames && now - steadyState.firstTs >= requiredMs
+
+          if (!isSteadyLocked) {
+            drawOverlay(res, pw, ph, 'aligning')
+            if (!specMatches) {
+              setHint(`检测到 ${res.numQ} 题卡（当前考试为 ${expTotal} 题）`)
+            } else if (maxMove > moveLimit && maxMove !== Infinity) {
+              setHint('画面仍在移动，请拿稳对准…')
+            } else {
+              setHint('已框住答题卡，正在稳定对焦…')
+            }
+          } else {
+            lockedSig = sig
+            steadyState = null
+            drawOverlay(res, pw, ph, 'locked')
+            setHint('识别完成！')
+            const thumbnail = res.homography
+              ? warpRgbaToDataUrl(rgba, res.homography, res.spec ?? res.numQ, 300)
+              : ''
+            onCaptureRef.current({ result: res, thumbnail })
+          }
         }
       }
 

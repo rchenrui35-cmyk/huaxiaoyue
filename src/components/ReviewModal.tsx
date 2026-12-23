@@ -4,6 +4,7 @@ import { getLayout, type QuestionType } from '../lib/layout'
 import {
   getExamSpec,
   gradeAnswers,
+  resolveRecordClassId,
   type ClassRoster,
   type Exam,
   type ScanRecord,
@@ -13,6 +14,7 @@ import {
 interface ReviewModalProps {
   exam: Exam
   roster?: ClassRoster
+  rosters?: ClassRoster[]
   initialRecord: ScanRecord
   title?: string
   onSave: (updated: ScanRecord) => void
@@ -28,6 +30,7 @@ function typeLabel(t: QuestionType): string {
 export const ReviewModal: React.FC<ReviewModalProps> = ({
   exam,
   roster,
+  rosters,
   initialRecord,
   title = '异常复核与确认',
   onSave,
@@ -37,6 +40,7 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
   const hasMultiType =
     layout.sections.length > 1 || (layout.sections[0] && layout.sections[0].type !== 'choice')
 
+  const [classId, setClassId] = useState<string>(() => resolveRecordClassId(initialRecord, exam))
   const [seat, setSeat] = useState<number>(initialRecord.seat || 1)
   const [answers, setAnswers] = useState<string[]>(() =>
     Array.from({ length: layout.numQ }, (_, i) => initialRecord.answers[i] ?? ''),
@@ -46,7 +50,7 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
   )
 
   const flaggedIndices = useMemo(
-    () => statuses.map((s, i) => (s !== 'ok' ? i : -1)).filter((i) => i >= 0),
+    () => statuses.map((s, i) => (s === 'blank' || s === 'multi' ? i : -1)).filter((i) => i >= 0),
     [statuses],
   )
 
@@ -55,7 +59,14 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
     [answers, exam],
   )
 
-  const studentName = roster?.students[seat]
+  const activeRoster = useMemo(() => {
+    if (rosters && rosters.length > 0) {
+      return rosters.find((r) => r.id === classId)
+    }
+    return roster?.id === classId || !classId ? roster : undefined
+  }, [rosters, roster, classId])
+
+  const studentName = activeRoster?.students[seat]
 
   function setAnswerAt(idx: number, val: string) {
     setAnswers((prev) => {
@@ -74,6 +85,7 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
     const cleanSeat = Math.max(1, Math.min(60, Math.round(seat || 1)))
     onSave({
       ...initialRecord,
+      classId,
       seat: cleanSeat,
       answers,
       statuses,
@@ -111,6 +123,23 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
           )}
 
           <div className="card" style={{ padding: 10, background: 'var(--surface-alt)' }}>
+            {rosters && rosters.length > 0 && (
+              <div className="field" style={{ marginBottom: 8 }}>
+                <span className="field-label">所属班级</span>
+                <select
+                  className="select"
+                  value={classId}
+                  onChange={(e) => setClassId(e.target.value)}
+                >
+                  <option value="">不关联班级名单（未分班）</option>
+                  {rosters.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.name}（{Object.keys(r.students).length}人）
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
             <div className="row-between">
               <div className="field" style={{ flex: 1 }}>
                 <span className="field-label">
@@ -188,25 +217,31 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
                 const keyOpt = exam.answerKey[idx]
                 const isWrong = Boolean(keyOpt && ans !== keyOpt)
                 const isRight = Boolean(keyOpt && ans === keyOpt)
-                return (
-                  <div
-                    key={idx}
-                    className="row-between"
-                    style={{
-                      padding: '4px 6px',
-                      borderRadius: 8,
-                      background: statuses[idx] !== 'ok' ? 'var(--warn-soft)' : 'transparent',
-                    }}
-                  >
-                    <div style={{ fontSize: 13 }}>
-                      <strong>#{q.num}</strong>
-                      {hasMultiType && (
-                        <span className="muted" style={{ marginLeft: 4 }}>
-                          [{typeLabel(q.type)}]
-                        </span>
-                      )}{' '}
-                      {keyOpt && <span className="muted">(标答 {keyOpt})</span>}
-                    </div>
+                  const isWarn = statuses[idx] === 'blank' || statuses[idx] === 'multi'
+                  return (
+                    <div
+                      key={idx}
+                      className="row-between"
+                      style={{
+                        padding: '4px 6px',
+                        borderRadius: 8,
+                        background: isWarn ? 'var(--warn-soft)' : 'transparent',
+                      }}
+                    >
+                      <div style={{ fontSize: 13 }}>
+                        <strong>#{q.num}</strong>
+                        {hasMultiType && (
+                          <span className="muted" style={{ marginLeft: 4 }}>
+                            [{typeLabel(q.type)}]
+                          </span>
+                        )}{' '}
+                        {statuses[idx] === 'low' && (
+                          <span className="muted" style={{ fontSize: 11 }}>
+                            [浅涂]
+                          </span>
+                        )}{' '}
+                        {keyOpt && <span className="muted">(标答 {keyOpt})</span>}
+                      </div>
                     <div className="pill-group" style={{ flexWrap: 'wrap' }}>
                       {q.options.map((opt) => {
                         let cls = 'pill'

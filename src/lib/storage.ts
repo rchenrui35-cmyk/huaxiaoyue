@@ -41,6 +41,8 @@ export type ScanStatus = 'ok' | 'blank' | 'multi' | 'low'
 export interface ScanRecord {
   id: string
   examId: string
+  /** 所属班级名单 ID（支持同一场考试按不同班级批改与汇总；'' 表示未关联名单） */
+  classId?: string
   seat: number
   answers: string[]
   statuses: ScanStatus[]
@@ -50,6 +52,16 @@ export interface ScanRecord {
   /** 拉平缩略图 JPEG DataURL */
   thumbnail?: string
   scannedAt: number
+}
+
+export function resolveRecordClassId(rec: ScanRecord, exam?: Exam | null): string {
+  if (rec.classId !== undefined) return rec.classId
+  return exam?.rosterId ?? ''
+}
+
+export function getRosterDisplayName(classId: string, rosters: ClassRoster[]): string {
+  if (!classId) return '未分班'
+  return rosters.find((r) => r.id === classId)?.name ?? '已删班级'
 }
 
 const DB_NAME = 'quick-omr-db'
@@ -311,9 +323,19 @@ export function parseRosterText(text: string): Record<number, string> {
 export function exportExamCsv(
   exam: Exam,
   records: ScanRecord[],
-  roster?: ClassRoster,
+  rostersOrSingle?: ClassRoster | ClassRoster[],
+  scopeLabel?: string,
 ): void {
-  const sorted = [...records].sort((a, b) => a.seat - b.seat)
+  const rosters = Array.isArray(rostersOrSingle)
+    ? rostersOrSingle
+    : rostersOrSingle
+      ? [rostersOrSingle]
+      : []
+  const sorted = [...records].sort((a, b) => {
+    const ca = getRosterDisplayName(resolveRecordClassId(a, exam), rosters)
+    const cb = getRosterDisplayName(resolveRecordClassId(b, exam), rosters)
+    return ca.localeCompare(cb, 'zh-CN') || a.seat - b.seat
+  })
   const L = getLayout(getExamSpec(exam))
   const hasMultiType = L.sections.length > 1 || (L.sections[0] && L.sections[0].type !== 'choice')
   const typeTag = (t: QuestionType) => (t === 'judge' ? '[判断]' : t === 'match' ? '[连线]' : '[选择]')
@@ -322,7 +344,7 @@ export function exportExamCsv(
     const prefix = hasMultiType ? `${typeTag(q.type)}` : ''
     return `第${q.num}题${prefix}(${exam.answerKey[q.index] || '-'})`
   })
-  const headers = ['座号', '姓名', '得分', '答对题数', '状态', ...qHeaders]
+  const headers = ['班级', '座号', '姓名', '得分', '答对题数', '状态', ...qHeaders]
 
   const csvCell = (v: string | number) => {
     const s = String(v)
@@ -331,11 +353,16 @@ export function exportExamCsv(
 
   const rows: string[] = [headers.map(csvCell).join(',')]
   for (const r of sorted) {
+    const cid = resolveRecordClassId(r, exam)
+    const roster = rosters.find((x) => x.id === cid)
+    const className = getRosterDisplayName(cid, rosters)
     const seatStr = String(r.seat).padStart(2, '0')
     const name = roster?.students[r.seat] ?? ''
     const statusLabel = r.needsReview ? '待核对' : '正常'
     const qVals = L.questions.map((q) => r.answers[q.index] || '空')
-    rows.push([seatStr, name, r.score, r.correctCount, statusLabel, ...qVals].map(csvCell).join(','))
+    rows.push(
+      [className, seatStr, name, r.score, r.correctCount, statusLabel, ...qVals].map(csvCell).join(','),
+    )
   }
 
   // 末尾增加每题正确率统计行
@@ -348,13 +375,16 @@ export function exportExamCsv(
       const ok = sorted.filter((r) => r.answers[q.index] === k).length
       return `${Math.round((ok / sorted.length) * 100)}%`
     })
-    rows.push(['汇总', `共${sorted.length}人`, `均分${avgScore}`, '', '', ...accRow].map(csvCell).join(','))
+    rows.push(
+      ['汇总', '', `共${sorted.length}人`, `均分${avgScore}`, '', '', ...accRow].map(csvCell).join(','),
+    )
   }
 
   const bom = '\uFEFF'
   const blob = new Blob([bom + rows.join('\r\n')], { type: 'text/csv;charset=utf-8;' })
   const safeTitle = (exam.title || '成绩单').replace(/[\\/:*?"<>|]/g, '_')
-  const filename = `${safeTitle}_成绩明细.csv`
+  const safeScope = scopeLabel ? `_${scopeLabel.replace(/[\\/:*?"<>|]/g, '_')}` : ''
+  const filename = `${safeTitle}${safeScope}_成绩明细.csv`
 
   if (hasAndroidShare()) {
     void blobToBase64(blob)

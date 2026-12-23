@@ -459,7 +459,7 @@ export const ExamsPage: React.FC<ExamsPageProps> = ({
             </div>
 
             <div className="field">
-              <span className="field-label">关联班级名单（可选，用于自动匹配座号姓名）</span>
+              <span className="field-label">默认班级名单（可选；同一场考试阅卷时可随时切换不同班级）</span>
               <select
                 className="select"
                 value={editing.rosterId ?? ''}
@@ -467,7 +467,7 @@ export const ExamsPage: React.FC<ExamsPageProps> = ({
                   setEditing({ ...editing, rosterId: e.target.value || undefined })
                 }
               >
-                <option value="">不关联（按 01–60 座号统计）</option>
+                <option value="">不预设（阅卷页按需选班）</option>
                 {rosters.map((r) => (
                   <option key={r.id} value={r.id}>
                     {r.name}（{Object.keys(r.students).length}人）

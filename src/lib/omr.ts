@@ -605,16 +605,20 @@ function sampleBubbleRow(
 
   const isTwoOpt = fills.length === 2
   const isMulti = isTwoOpt
-    ? second.f >= 0.35 && second.f >= best.f * 0.62
-    : second.f >= 0.3 && secondRel >= 0.2 && second.f >= best.f * 0.62
+    ? second.f >= 0.3 && second.f >= best.f * 0.6
+    : second.f >= 0.26 && secondRel >= 0.16 && second.f >= best.f * 0.58
+  const isAmbiguousTie =
+    best.f >= 0.18 && second.f >= best.f * 0.68 && best.f - second.f < 0.08
+  const isBlank =
+    best.f < 0.15 || (best.f < 0.24 && (bestRel < 0.1 || best.f - second.f < 0.08))
 
-  if (best.f < 0.28 && bestRel < 0.18) {
+  if (isBlank) {
     status = 'blank'
     selectedIndex = null
-  } else if (isMulti) {
+  } else if (isMulti || isAmbiguousTie) {
     status = 'multi'
     selectedIndex = null
-  } else if (best.f < 0.38 || best.f - second.f < 0.14) {
+  } else if (best.f < 0.34 || best.f - second.f < 0.13) {
     status = 'low'
   }
 
@@ -770,7 +774,9 @@ export function recognizeCard(img: RgbaImage, expected?: number | CardSpec): Omr
 
   if (tensRes.selectedIndex != null && unitsRes.selectedIndex != null) {
     seatNum = tensRes.selectedIndex * 10 + unitsRes.selectedIndex
-    if (tensRes.status !== 'ok' || unitsRes.status !== 'ok' || seatNum === 0 || seatNum > 60) {
+    if (seatNum === 0 || seatNum > 60) {
+      seatStatus = 'blank'
+    } else if (tensRes.status === 'low' || unitsRes.status === 'low') {
       seatStatus = 'low'
     }
   } else {
@@ -787,10 +793,16 @@ export function recognizeCard(img: RgbaImage, expected?: number | CardSpec): Omr
   }
 
   // 识别各题（支持选择 4 项 / 判断 2 项 / 连线 5 项）
-  let needsReview = seat.status !== 'ok'
+  // 涂得轻（low）只要唯一识别出选项就直接计分；仅座号无效、空白（blank）或多涂（multi）需人工确认
+  let needsReview =
+    seat.seat == null ||
+    seat.seat < 1 ||
+    seat.seat > 60 ||
+    seat.status === 'blank' ||
+    seat.status === 'multi'
   const questions: OmrQuestionResult[] = L.questions.map((q) => {
     const r = sampleBubbleRow(q.bubbles, H, fullGray, width, height, inkBlack)
-    if (r.status !== 'ok') needsReview = true
+    if (r.status === 'blank' || r.status === 'multi') needsReview = true
     return {
       num: q.num,
       type: q.type,

@@ -17,7 +17,9 @@ import {
   formatSpecSummary,
   getExamFullScore,
   getExamSpec,
+  getRosterDisplayName,
   gradeAnswers,
+  resolveRecordClassId,
   uid,
   type ClassRoster,
   type Exam,
@@ -38,6 +40,7 @@ interface ScanPageProps {
 }
 
 const VOICE_KEY = 'quick-omr-voice'
+const CLASS_KEY_PREFIX = 'quick-omr-class-'
 
 export const ScanPage: React.FC<ScanPageProps> = ({
   exams,
@@ -65,11 +68,45 @@ export const ScanPage: React.FC<ScanPageProps> = ({
     }
   })
   const [reviewing, setReviewing] = useState<{ record: ScanRecord; title: string } | null>(null)
+  const [selectedClassId, setSelectedClassId] = useState<string>('')
+  const [listScope, setListScope] = useState<'class' | 'all'>('class')
   const [duplicatePrompt, setDuplicatePrompt] = useState<{
     existing: ScanRecord
     incoming: ScanRecord
     fromLiveCamera: boolean
   } | null>(null)
+
+  useEffect(() => {
+    if (!activeExam) {
+      setSelectedClassId('')
+      return
+    }
+    let nextId = ''
+    try {
+      const saved = localStorage.getItem(`${CLASS_KEY_PREFIX}${activeExam.id}`)
+      if (saved !== null) {
+        nextId = saved === '' || rosters.some((r) => r.id === saved) ? saved : ''
+      } else if (activeExam.rosterId && rosters.some((r) => r.id === activeExam.rosterId)) {
+        nextId = activeExam.rosterId
+      }
+    } catch {
+      if (activeExam.rosterId && rosters.some((r) => r.id === activeExam.rosterId)) {
+        nextId = activeExam.rosterId
+      }
+    }
+    setSelectedClassId(nextId)
+  }, [activeExam?.id, activeExam?.rosterId, rosters])
+
+  function handleSelectClass(cid: string) {
+    setSelectedClassId(cid)
+    if (activeExam) {
+      try {
+        localStorage.setItem(`${CLASS_KEY_PREFIX}${activeExam.id}`, cid)
+      } catch {
+        // ignore
+      }
+    }
+  }
 
   function clearPendingAutoResume() {
     if (autoResumeCancelRef.current) {
@@ -86,8 +123,8 @@ export const ScanPage: React.FC<ScanPageProps> = ({
   }, [])
 
   const activeRoster = useMemo(
-    () => rosters.find((r) => r.id === activeExam?.rosterId),
-    [rosters, activeExam],
+    () => rosters.find((r) => r.id === selectedClassId),
+    [rosters, selectedClassId],
   )
 
   const activeSpec = useMemo(
@@ -99,6 +136,20 @@ export const ScanPage: React.FC<ScanPageProps> = ({
     () => (activeExam ? records.filter((r) => r.examId === activeExam.id) : []),
     [records, activeExam],
   )
+
+  const classRecords = useMemo(
+    () =>
+      activeExam
+        ? examRecords.filter((r) => resolveRecordClassId(r, activeExam) === selectedClassId)
+        : [],
+    [examRecords, activeExam, selectedClassId],
+  )
+
+  const hasMultipleClasses = useMemo(() => {
+    if (!activeExam) return false
+    const ids = new Set(examRecords.map((r) => resolveRecordClassId(r, activeExam)))
+    return ids.size > 1
+  }, [examRecords, activeExam])
 
   const keyCount = useMemo(
     () => (activeExam ? activeExam.answerKey.filter(Boolean).length : 0),
@@ -136,6 +187,7 @@ export const ScanPage: React.FC<ScanPageProps> = ({
     return {
       id: uid('rec'),
       examId: exam.id,
+      classId: selectedClassId,
       seat,
       answers,
       statuses,
@@ -168,11 +220,14 @@ export const ScanPage: React.FC<ScanPageProps> = ({
 
     if (incoming.needsReview) {
       playWarningBeep()
-      setReviewing({ record: incoming, title: '检测到漏涂/多涂/座号异常，请核对' })
+      setReviewing({ record: incoming, title: '检测到空白漏涂/多涂/座号异常，请核对' })
       return
     }
 
-    const existing = examRecords.find((r) => r.seat === incoming.seat)
+    const incomingClassId = resolveRecordClassId(incoming, activeExam)
+    const existing = examRecords.find(
+      (r) => resolveRecordClassId(r, activeExam) === incomingClassId && r.seat === incoming.seat,
+    )
     if (existing) {
       playWarningBeep()
       setDuplicatePrompt({ existing, incoming, fromLiveCamera })
@@ -187,8 +242,11 @@ export const ScanPage: React.FC<ScanPageProps> = ({
     await onSaveRecord(rec)
     playSuccessBeep()
     const seatStr = String(rec.seat).padStart(2, '0')
-    const name = activeRoster?.students[rec.seat]
-    const msg = `${name ? `${name}（${seatStr}号）` : `座号 ${seatStr}`} · ${rec.score} 分 (${rec.correctCount}/${activeExam?.numQ ?? rec.answers.length})`
+    const recClassId = resolveRecordClassId(rec, activeExam)
+    const recRoster = rosters.find((r) => r.id === recClassId)
+    const name = recRoster?.students[rec.seat]
+    const classPrefix = recRoster ? `${recRoster.name} ` : ''
+    const msg = `${classPrefix}${name ? `${name}（${seatStr}号）` : `座号 ${seatStr}`} · ${rec.score} 分 (${rec.correctCount}/${activeExam?.numQ ?? rec.answers.length})`
     setLastToast(msg)
     setStatusNotice(`已记录：${msg}`)
     setResultPopup(rec)
@@ -237,7 +295,7 @@ export const ScanPage: React.FC<ScanPageProps> = ({
     if (!activeExam || !activeSpec) return
     try {
       setStatusNotice('正在生成模拟涂卡并运行识别…')
-      const usedSeats = new Set(examRecords.map((r) => r.seat))
+      const usedSeats = new Set(classRecords.map((r) => r.seat))
       let seat = 1
       while (usedSeats.has(seat) && seat < 60) seat++
       const mock = generateMockFilledCard(activeSpec, activeExam.answerKey, seat, 0.15)
@@ -281,12 +339,16 @@ export const ScanPage: React.FC<ScanPageProps> = ({
   }
 
   const popupSeatStr = resultPopup ? String(resultPopup.seat).padStart(2, '0') : ''
-  const popupName = resultPopup ? activeRoster?.students[resultPopup.seat] : undefined
+  const popupClassId = resultPopup ? resolveRecordClassId(resultPopup, activeExam) : ''
+  const popupRoster = resultPopup ? rosters.find((r) => r.id === popupClassId) : undefined
+  const popupClassName = resultPopup ? getRosterDisplayName(popupClassId, rosters) : ''
+  const popupName = resultPopup ? popupRoster?.students[resultPopup.seat] : undefined
   const fullScore = getExamFullScore(activeExam)
+  const displayedRecords = listScope === 'class' ? classRecords : examRecords
 
   return (
     <div className="page-content">
-      {/* 当前考试栏 */}
+      {/* 当前考试与班级栏 */}
       <div className="card">
         <div className="field">
           <div className="row-between">
@@ -307,6 +369,32 @@ export const ScanPage: React.FC<ScanPageProps> = ({
           <div className="muted" style={{ fontSize: 12 }}>
             {formatSpecSummary(activeExam)}
           </div>
+        </div>
+
+        <div className="field" style={{ marginTop: 10 }}>
+          <div className="row-between">
+            <span className="field-label">当前批改班级（可随时切换）</span>
+            <span className="muted" style={{ fontSize: 12 }}>
+              本班 {classRecords.length} 份 · 本场共 {examRecords.length} 份
+            </span>
+          </div>
+          <select
+            className="select"
+            value={selectedClassId}
+            onChange={(e) => handleSelectClass(e.target.value)}
+          >
+            <option value="">不关联班级名单（按 01–60 座号）</option>
+            {rosters.map((r) => (
+              <option key={r.id} value={r.id}>
+                {r.name}（{Object.keys(r.students).length}人）
+              </option>
+            ))}
+          </select>
+          {rosters.length === 0 && (
+            <div className="muted" style={{ fontSize: 12 }}>
+              提示：去「统计 → 班级名单」导入多个班级名单后，同一场考试即可分班连扫。
+            </div>
+          )}
         </div>
 
         {keyCount < activeExam.numQ && (
@@ -401,19 +489,41 @@ export const ScanPage: React.FC<ScanPageProps> = ({
       {/* 已阅列表 */}
       <div className="card">
         <div className="card-title">
-          <span>已阅答题卡（{examRecords.length} 份）</span>
-          {activeRoster && <span className="badge badge-info">{activeRoster.name}</span>}
+          <span>
+            已阅答题卡（{displayedRecords.length} 份）
+          </span>
+          <div className="row" style={{ gap: 6 }}>
+            <button
+              type="button"
+              className={`btn btn-sm ${listScope === 'class' ? 'btn-primary' : ''}`}
+              onClick={() => setListScope('class')}
+            >
+              {activeRoster ? activeRoster.name : '当前班'} ({classRecords.length})
+            </button>
+            <button
+              type="button"
+              className={`btn btn-sm ${listScope === 'all' ? 'btn-primary' : ''}`}
+              onClick={() => setListScope('all')}
+            >
+              全部 ({examRecords.length})
+            </button>
+          </div>
         </div>
 
-        {examRecords.length === 0 ? (
+        {displayedRecords.length === 0 ? (
           <div className="muted" style={{ padding: '12px 0', textAlign: 'center' }}>
-            暂无扫卡记录，点击上方按钮开始阅卷
+            {listScope === 'class' && examRecords.length > 0
+              ? '当前班级暂无扫卡记录，点击上方按钮开始连扫或切换到「全部」查看'
+              : '暂无扫卡记录，点击上方按钮开始阅卷'}
           </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            {examRecords.map((rec) => {
+            {displayedRecords.map((rec) => {
               const seatStr = String(rec.seat).padStart(2, '0')
-              const name = activeRoster?.students[rec.seat]
+              const recCid = resolveRecordClassId(rec, activeExam)
+              const recRoster = rosters.find((r) => r.id === recCid)
+              const recClassName = getRosterDisplayName(recCid, rosters)
+              const name = recRoster?.students[rec.seat]
               return (
                 <div
                   key={rec.id}
@@ -431,7 +541,10 @@ export const ScanPage: React.FC<ScanPageProps> = ({
                       setReviewing({ record: rec, title: `查看 / 修改 座号 ${seatStr}` })
                     }
                   >
-                    <div className="row" style={{ gap: 6 }}>
+                    <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                      {(listScope === 'all' || hasMultipleClasses) && (
+                        <span className="badge badge-info">{recClassName}</span>
+                      )}
                       <strong>座号 {seatStr}</strong>
                       {name && <span>{name}</span>}
                       {rec.needsReview && <span className="badge badge-warn">已核</span>}
@@ -474,7 +587,7 @@ export const ScanPage: React.FC<ScanPageProps> = ({
           mode="grade"
           expectedSpec={activeSpec}
           answerKey={activeExam.answerKey}
-          bannerText={`${activeExam.title} · 已阅 ${examRecords.length} 份`}
+          bannerText={`${activeExam.title}${activeRoster ? ` · ${activeRoster.name}` : ''} · 本班已阅 ${classRecords.length} 份`}
           lastToast={lastToast}
           paused={Boolean(reviewing || duplicatePrompt || resultPopup)}
           voiceEnabled={voiceEnabled}
@@ -496,13 +609,16 @@ export const ScanPage: React.FC<ScanPageProps> = ({
           <div className="modal-sheet">
             <div className="modal-head">
               <span>✅ 扫描完成</span>
-              <span className="badge badge-ok">本场已阅 {examRecords.length} 份</span>
+              <span className="badge badge-ok">
+                {popupRoster ? `${popupRoster.name} ` : ''}本班已阅 {classRecords.length} 份
+              </span>
             </div>
             <div className="modal-body" style={{ textAlign: 'center', padding: '16px 14px' }}>
               <div style={{ fontSize: 26, fontWeight: 800, color: 'var(--text)' }}>
                 {popupName || `座号 ${popupSeatStr}`}
               </div>
               <div className="muted" style={{ marginTop: 2 }}>
+                {popupRoster ? `${popupClassName} · ` : ''}
                 {popupName ? `座号 ${popupSeatStr}` : '未关联班级名单（可去统计页导入）'}
               </div>
 
@@ -651,12 +767,17 @@ export const ScanPage: React.FC<ScanPageProps> = ({
         <ReviewModal
           exam={activeExam}
           roster={activeRoster}
+          rosters={rosters}
           initialRecord={reviewing.record}
           title={reviewing.title}
           onSave={async (updated) => {
             setReviewing(null)
+            const updatedCid = resolveRecordClassId(updated, activeExam)
             const dup = examRecords.find(
-              (r) => r.seat === updated.seat && r.id !== updated.id,
+              (r) =>
+                resolveRecordClassId(r, activeExam) === updatedCid &&
+                r.seat === updated.seat &&
+                r.id !== updated.id,
             )
             const saved = dup ? { ...updated, id: dup.id } : updated
             await onSaveRecord(saved)
@@ -675,6 +796,7 @@ export const ScanPage: React.FC<ScanPageProps> = ({
             <div className="modal-body">
               <p style={{ margin: 0, lineHeight: 1.6 }}>
                 <strong>
+                  {activeRoster ? `${activeRoster.name} · ` : ''}
                   座号 {String(duplicatePrompt.incoming.seat).padStart(2, '0')}
                   {activeRoster?.students[duplicatePrompt.incoming.seat]
                     ? `（${activeRoster.students[duplicatePrompt.incoming.seat]}）`
