@@ -52,6 +52,10 @@ export interface OmrResult {
   seat?: OmrSeatResult
   questions?: OmrQuestionResult[]
   needsReview: boolean
+  /** 诊断指标（供实拍端判断对焦清晰度与环境亮度） */
+  barGap?: number
+  contrast?: number
+  avgLuma?: number
 }
 
 interface BlobCandidate {
@@ -544,40 +548,43 @@ function sampleBubbleRow(
   fullGray: Uint8Array,
   w: number,
   h: number,
-  inkBlack: number,
+  getInk: (p: Pt) => number,
 ): {
   selectedIndex: number | null
   status: BubbleStatus
   fills: number[]
   centerPx: Pt[]
+  contrasts: number[]
 } {
   const fills: number[] = []
+  const deltas: number[] = []
+  const contrasts: number[] = []
   const centerPx: Pt[] = []
 
   for (const p of pts) {
     centerPx.push(projectPoint(H, p))
 
-    // 1. 采样气泡内部 5x4 网格
+    // 1. 采样气泡内部 5x4 网格（适度内缩，远离外框线与轻微纸面弯曲错位）
     const innerVals: number[] = []
     for (let iy = 0; iy < 4; iy++) {
-      const dy = -1.25 + (2.5 * iy) / 3
+      const dy = -1.0 + (2.0 * iy) / 3
       for (let ix = 0; ix < 5; ix++) {
-        const dx = -1.75 + (3.5 * ix) / 4
+        const dx = -1.5 + (3.0 * ix) / 4
         const px = projectPoint(H, { x: p.x + dx, y: p.y + dy })
         innerVals.push(sampleGrayBilinear(fullGray, w, h, px.x, px.y))
       }
     }
     innerVals.sort((a, b) => a - b)
-    // 截尾均值：去掉最暗 10% 和最亮 15%
-    const lo = Math.floor(innerVals.length * 0.1)
+    // 截尾均值：去掉最暗 15%（抑制气泡中央印刷字母笔画干扰）和最亮 15%
+    const lo = Math.floor(innerVals.length * 0.15)
     const hi = Math.ceil(innerVals.length * 0.85)
     let sumInner = 0
     for (let k = lo; k < hi; k++) sumInner += innerVals[k]
     const meanInner = sumInner / Math.max(1, hi - lo)
 
-    // 2. 采样气泡上下白纸区（y ± 3.0mm）计算局部白纸亮度，抗强光影渐变
+    // 2. 采样气泡上下白纸区（y ± 2.9mm）计算局部白纸亮度，抗强光影渐变
     const bgVals: number[] = []
-    for (const dy of [-3.0, 3.0]) {
+    for (const dy of [-2.9, 2.9]) {
       for (const dx of [-2.4, -0.8, 0.8, 2.4]) {
         const px = projectPoint(H, { x: p.x + dx, y: p.y + dy })
         if (px.x >= 0 && px.x < w && px.y >= 0 && px.y < h) {
@@ -586,11 +593,16 @@ function sampleBubbleRow(
       }
     }
     bgVals.sort((a, b) => a - b)
-    const paperBg = bgVals.length > 0 ? bgVals[Math.floor(bgVals.length * 0.75)] : 240
+    const paperBg = bgVals.length > 0 ? bgVals[Math.floor(bgVals.length * 0.8)] : 240
 
-    const denom = Math.max(30, paperBg - inkBlack)
-    const fill = clamp((paperBg - meanInner) / denom, 0, 1)
+    const localInk = getInk(p)
+    const contrast = Math.max(0, paperBg - localInk)
+    contrasts.push(contrast)
+    const denom = Math.max(35, contrast)
+    const rawDelta = Math.max(0, paperBg - meanInner)
+    const fill = clamp(rawDelta / denom, 0, 1)
     fills.push(fill)
+    deltas.push(rawDelta)
   }
 
   const indexed = fills.map((f, idx) => ({ f, idx })).sort((a, b) => b.f - a.f)
@@ -599,6 +611,8 @@ function sampleBubbleRow(
   const restMedian = median(indexed.slice(1).map((x) => x.f))
   const bestRel = best.f - restMedian
   const secondRel = second.f - restMedian
+  const bestDelta = deltas[best.idx] ?? 0
+  const secondDelta = second.idx >= 0 ? (deltas[second.idx] ?? 0) : 0
 
   let status: BubbleStatus = 'ok'
   let selectedIndex: number | null = best.idx
@@ -606,11 +620,13 @@ function sampleBubbleRow(
   const isTwoOpt = fills.length === 2
   const isMulti = isTwoOpt
     ? second.f >= 0.3 && second.f >= best.f * 0.6
-    : second.f >= 0.26 && secondRel >= 0.16 && second.f >= best.f * 0.58
+    : second.f >= 0.27 && secondRel >= 0.16 && second.f >= best.f * 0.58
   const isAmbiguousTie =
-    best.f >= 0.18 && second.f >= best.f * 0.68 && best.f - second.f < 0.08
+    best.f >= 0.2 && second.f >= best.f * 0.68 && best.f - second.f < 0.08
   const isBlank =
-    best.f < 0.15 || (best.f < 0.24 && (bestRel < 0.1 || best.f - second.f < 0.08))
+    best.f < 0.18 ||
+    (best.f < 0.27 && (bestRel < 0.12 || best.f - second.f < 0.09)) ||
+    (best.f < 0.3 && bestDelta - secondDelta < 9)
 
   if (isBlank) {
     status = 'blank'
@@ -618,11 +634,11 @@ function sampleBubbleRow(
   } else if (isMulti || isAmbiguousTie) {
     status = 'multi'
     selectedIndex = null
-  } else if (best.f < 0.34 || best.f - second.f < 0.13) {
+  } else if (best.f < 0.36 || best.f - second.f < 0.13) {
     status = 'low'
   }
 
-  return { selectedIndex, status, fills, centerPx }
+  return { selectedIndex, status, fills, centerPx, contrasts }
 }
 
 /** 识别单张答题卡图像 */
@@ -639,6 +655,10 @@ export function recognizeCard(img: RgbaImage, expected?: number | CardSpec): Omr
 
   const fullGray = toFullGray(img)
   const { small, sw, sh, scale } = downscaleGray(fullGray, width, height, 480)
+  let lumaSum = 0
+  for (let i = 0; i < small.length; i++) lumaSum += small[i]
+  const avgLuma = Math.round(lumaSum / Math.max(1, small.length))
+
   const blobs = findMarkerBlobs(small, sw, sh)
 
   if (blobs.length < 4) {
@@ -647,6 +667,7 @@ export function recognizeCard(img: RgbaImage, expected?: number | CardSpec): Omr
       reason: `未检测到完整的四个四角黑块（仅找到 ${blobs.length} 个）`,
       numQ: expectedTotal,
       needsReview: true,
+      avgLuma,
     }
   }
 
@@ -737,6 +758,7 @@ export function recognizeCard(img: RgbaImage, expected?: number | CardSpec): Omr
       reason: '未能识别顶部编码条，请保持四角黑块清晰入框',
       numQ: expectedTotal,
       needsReview: true,
+      avgLuma,
     }
   }
 
@@ -750,25 +772,34 @@ export function recognizeCard(img: RgbaImage, expected?: number | CardSpec): Omr
   ]
   const H = computeHomography(srcMm, corners)
   if (!H) {
-    return { ok: false, reason: '透视变换求解失败', numQ, spec, needsReview: true }
+    return { ok: false, reason: '透视变换求解失败', numQ, spec, needsReview: true, avgLuma }
   }
 
-  // 从 4 个定位块中心内侧取黑墨基线
-  const markerSamples: number[] = []
-  for (const c of srcMm) {
+  // 分别采样 4 个定位块内部黑墨灰度并双线性插值，抑制单侧阴影/角落反光带来的基准漂移
+  const rawCornerInks = srcMm.map((c) => {
+    const s: number[] = []
     for (const dy of [-1.5, 0, 1.5]) {
       for (const dx of [-1.5, 0, 1.5]) {
         const px = projectPoint(H, { x: c.x + dx, y: c.y + dy })
-        markerSamples.push(sampleGrayBilinear(fullGray, width, height, px.x, px.y))
+        s.push(sampleGrayBilinear(fullGray, width, height, px.x, px.y))
       }
     }
+    s.sort((a, b) => a - b)
+    return s[Math.floor(s.length * 0.35)]
+  })
+  const minCornerInk = Math.min(...rawCornerInks)
+  const cornerInks = rawCornerInks.map((v) => Math.min(v, minCornerInk + 40))
+  const getInkAt = (p: Pt): number => {
+    const u = clamp(p.x / FRAME_W, 0, 1)
+    const v = clamp(p.y / Math.max(1, L.frameH), 0, 1)
+    const top = cornerInks[0] * (1 - u) + cornerInks[1] * u
+    const bot = cornerInks[3] * (1 - u) + cornerInks[2] * u
+    return top * (1 - v) + bot * v
   }
-  markerSamples.sort((a, b) => a - b)
-  const inkBlack = markerSamples[Math.floor(markerSamples.length * 0.35)]
 
   // 识别座号
-  const tensRes = sampleBubbleRow(L.seatTens, H, fullGray, width, height, inkBlack)
-  const unitsRes = sampleBubbleRow(L.seatUnits, H, fullGray, width, height, inkBlack)
+  const tensRes = sampleBubbleRow(L.seatTens, H, fullGray, width, height, getInkAt)
+  const unitsRes = sampleBubbleRow(L.seatUnits, H, fullGray, width, height, getInkAt)
   let seatNum: number | null = null
   let seatStatus: BubbleStatus = 'ok'
 
@@ -800,8 +831,10 @@ export function recognizeCard(img: RgbaImage, expected?: number | CardSpec): Omr
     seat.seat > 60 ||
     seat.status === 'blank' ||
     seat.status === 'multi'
+  const allContrasts: number[] = [...tensRes.contrasts, ...unitsRes.contrasts]
   const questions: OmrQuestionResult[] = L.questions.map((q) => {
-    const r = sampleBubbleRow(q.bubbles, H, fullGray, width, height, inkBlack)
+    const r = sampleBubbleRow(q.bubbles, H, fullGray, width, height, getInkAt)
+    allContrasts.push(...r.contrasts)
     if (r.status === 'blank' || r.status === 'multi') needsReview = true
     return {
       num: q.num,
@@ -827,6 +860,9 @@ export function recognizeCard(img: RgbaImage, expected?: number | CardSpec): Omr
     seat,
     questions,
     needsReview,
+    barGap: Math.round(bestMatch.gap),
+    contrast: Math.round(median(allContrasts)),
+    avgLuma,
   }
 }
 

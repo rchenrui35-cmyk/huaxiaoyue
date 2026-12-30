@@ -140,12 +140,15 @@ export function speakScore(
           window.__onAndroidTtsDone = undefined
           finish(350)
         }
-        window.AndroidNative!.speak!(text)
+        const started = window.AndroidNative!.speak!(text)
+        if (started !== false) {
+          return
+        }
+        window.__onAndroidTtsDone = undefined
       } catch {
         window.__onAndroidTtsDone = undefined
-        finish(600)
       }
-      return
+      // 原生 TTS 未就绪或设备缺失语音引擎时，自动降级尝试 WebView speechSynthesis
     }
     try {
       const synth = window.speechSynthesis

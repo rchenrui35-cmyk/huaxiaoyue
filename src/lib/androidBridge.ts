@@ -1,5 +1,5 @@
 export interface AndroidNativeBridge {
-  speak?: (text: string) => void
+  speak?: (text: string) => boolean
   stopSpeak?: () => void
   shareFile?: (base64: string, filename: string, mimeType: string) => boolean
 }

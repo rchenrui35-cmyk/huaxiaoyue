@@ -27,6 +27,8 @@ interface CameraScannerProps {
   onClose: () => void
 }
 
+const CAMERA_KEY = 'quick-omr-camera-id'
+
 export const CameraScanner: React.FC<CameraScannerProps> = ({
   mode,
   expectedSpec,
@@ -49,6 +51,16 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
   const [error, setError] = useState<string | null>(null)
   const [torchSupported, setTorchSupported] = useState(false)
   const [torchOn, setTorchOn] = useState(false)
+  const [lowLight, setLowLight] = useState(false)
+  const [cameraDevices, setCameraDevices] = useState<{ deviceId: string; label: string }[]>([])
+  const [selectedCameraId, setSelectedCameraId] = useState<string>(() => {
+    try {
+      return localStorage.getItem(CAMERA_KEY) || ''
+    } catch {
+      return ''
+    }
+  })
+  const [activeCameraId, setActiveCameraId] = useState<string>('')
   const [manualPause, setManualPause] = useState(false)
   const [hint, setHint] = useState('请将答题卡四角黑块完整放入画面中')
 
@@ -88,35 +100,83 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
         setError('当前浏览器不支持摄像头访问（请确保通过 HTTPS 打开页面）')
         return
       }
+      setError(null)
+      setTorchOn(false)
+      setTorchSupported(false)
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: { ideal: 'environment' },
-            width: { ideal: 1600 },
-            height: { ideal: 1200 },
-            frameRate: { ideal: 30 },
-          },
-          audio: false,
-        })
+        const baseVideo: MediaTrackConstraints = {
+          width: { ideal: 1600 },
+          height: { ideal: 1200 },
+        }
+        let stream: MediaStream
+        if (selectedCameraId) {
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({
+              video: { ...baseVideo, deviceId: { exact: selectedCameraId } },
+              audio: false,
+            })
+          } catch {
+            stream = await navigator.mediaDevices.getUserMedia({
+              video: { ...baseVideo, facingMode: { ideal: 'environment' } },
+              audio: false,
+            })
+          }
+        } else {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: { ...baseVideo, facingMode: { ideal: 'environment' } },
+            audio: false,
+          })
+        }
         if (!active) {
           stream.getTracks().forEach((t) => t.stop())
           return
         }
         streamRef.current = stream
         const track = stream.getVideoTracks()[0]
+        const settings = track?.getSettings?.() as
+          | (MediaTrackSettings & { deviceId?: string; zoom?: number })
+          | undefined
+        if (settings?.deviceId) {
+          setActiveCameraId(settings.deviceId)
+        }
+
         const caps = track?.getCapabilities?.() as
-          | (MediaTrackCapabilities & { torch?: boolean; focusMode?: string[] })
+          | (MediaTrackCapabilities & {
+              torch?: boolean
+              focusMode?: string[]
+              zoom?: { min: number; max: number }
+            })
           | undefined
         if (caps?.torch) {
           setTorchSupported(true)
         }
+        const adv: Record<string, unknown>[] = []
         if (caps?.focusMode?.includes('continuous')) {
+          adv.push({ focusMode: 'continuous' })
+        }
+        if (caps?.zoom && settings?.zoom != null && settings.zoom > 1.05 && caps.zoom.min <= 1) {
+          adv.push({ zoom: Math.max(caps.zoom.min, Math.min(1, caps.zoom.max)) })
+        }
+        if (adv.length > 0) {
           track
             .applyConstraints({
-              advanced: [{ focusMode: 'continuous' } as unknown as MediaTrackConstraintSet],
+              advanced: adv as unknown as MediaTrackConstraintSet[],
             })
             .catch(() => {})
         }
+
+        if (navigator.mediaDevices.enumerateDevices) {
+          navigator.mediaDevices
+            .enumerateDevices()
+            .then((devs) => {
+              if (!active) return
+              const videos = devs.filter((d) => d.kind === 'videoinput')
+              const rear = videos.filter((d) => !/front|user|selfie|前置/i.test(d.label))
+              setCameraDevices((rear.length > 0 ? rear : videos).map((d) => ({ deviceId: d.deviceId, label: d.label })))
+            })
+            .catch(() => {})
+        }
+
         const video = videoRef.current
         if (video) {
           video.srcObject = stream
@@ -148,13 +208,21 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
       const ctx = canvas.getContext('2d')!
       ctx.clearRect(0, 0, cw, ch)
 
-      if (!res?.ok || !res.corners || procW === 0 || procH === 0) {
-        // 中央引导框
-        const boxW = cw * 0.82
-        const boxH = ch * 0.52
-        const bx = (cw - boxW) / 2
-        const by = (ch - boxH) / 2
-        ctx.strokeStyle = 'rgba(255,255,255,0.45)'
+      // 与 CSS object-fit: contain 完全一致的完整视野映射
+      const hasFrame = procW > 0 && procH > 0
+      const scale = hasFrame ? Math.min(cw / procW, ch / procH) : 1
+      const offX = hasFrame ? (cw - procW * scale) / 2 : 0
+      const offY = hasFrame ? (ch - procH * scale) / 2 : 0
+      const viewW = hasFrame ? procW * scale : cw
+      const viewH = hasFrame ? procH * scale : ch
+
+      if (!res?.ok || !res.corners || !hasFrame) {
+        // 中央引导框（完整落在视频画面内）
+        const boxW = viewW * 0.86
+        const boxH = viewH * 0.72
+        const bx = offX + (viewW - boxW) / 2
+        const by = offY + (viewH - boxH) / 2
+        ctx.strokeStyle = 'rgba(255,255,255,0.5)'
         ctx.lineWidth = 2 * dpr
         ctx.setLineDash([8 * dpr, 6 * dpr])
         ctx.strokeRect(bx, by, boxW, boxH)
@@ -162,10 +230,6 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
         return
       }
 
-      // object-fit: cover 坐标映射
-      const scale = Math.max(cw / procW, ch / procH)
-      const offX = (cw - procW * scale) / 2
-      const offY = (ch - procH * scale) / 2
       const mapPt = (p: { x: number; y: number }) => ({
         x: p.x * scale + offX,
         y: p.y * scale + offY,
@@ -261,7 +325,7 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
         return
       }
 
-      const scale = Math.min(1, 900 / Math.max(vw, vh))
+      const scale = Math.min(1, 1100 / Math.max(vw, vh))
       const pw = Math.round(vw * scale)
       const ph = Math.round(vh * scale)
 
@@ -281,6 +345,8 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
 
       const res = recognizeCard(rgba, expectedSpecRef.current)
       const now = Date.now()
+      const isDim = (res.avgLuma ?? 255) < 88 || (res.contrast != null && res.contrast < 62)
+      setLowLight(isDim)
 
       if (!res.ok || !res.corners) {
         missCount++
@@ -288,8 +354,12 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
         if (missCount >= 3) {
           lockedSig = ''
         }
-        drawOverlay(null, 0, 0, 'searching')
-        setHint(res.reason || '请将答题卡四角黑块完整放入画面中')
+        drawOverlay(null, pw, ph, 'searching')
+        setHint(
+          (res.avgLuma ?? 255) < 75
+            ? '环境光线偏暗，建议开启右上角补光灯并保持四角黑块入框'
+            : res.reason || '请将答题卡四角黑块完整放入画面中',
+        )
       } else {
         missCount = 0
         const corners = res.corners
@@ -303,6 +373,9 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
           ) * 0.5
         const areaOk = quadArea >= pw * ph * 0.14
         const marginOk = corners.every((c) => c.x >= 4 && c.x <= pw - 5 && c.y >= 4 && c.y <= ph - 5)
+        const barGap = res.barGap ?? 0
+        const contrast = res.contrast ?? 0
+        const qualityOk = barGap >= 24 && contrast >= 38
 
         const answersStr = (res.questions ?? []).map((q) => q.answer || '_').join('')
         const specSig = res.spec
@@ -321,10 +394,18 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
           steadyState = null
           drawOverlay(res, pw, ph, 'aligning')
           setHint('请将答题卡放正并尽量占满引导框')
+        } else if (!qualityOk) {
+          steadyState = null
+          drawOverlay(res, pw, ph, 'aligning')
+          setHint(
+            contrast < 48 || (res.avgLuma ?? 255) < 75
+              ? '光线偏暗或反差过低，建议打开补光灯或移到亮处'
+              : '画面尚未对清，请拿稳手机等待对焦…',
+          )
         } else {
-          const moveLimit = Math.max(10, Math.min(pw, ph) * 0.022)
+          const moveLimit = Math.max(12, Math.min(pw, ph) * 0.022)
           let maxMove = Infinity
-          if (steadyState && now - steadyState.lastTs <= 350 && steadyState.sig === sig) {
+          if (steadyState && now - steadyState.lastTs <= 380 && steadyState.sig === sig) {
             maxMove = Math.max(
               ...corners.map((c, i) =>
                 Math.hypot(c.x - steadyState!.lastCorners[i].x, c.y - steadyState!.lastCorners[i].y),
@@ -346,8 +427,8 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
             }
           }
 
-          const requiredFrames = !res.needsReview && specMatches ? 3 : 3
-          const requiredMs = !res.needsReview && specMatches ? 200 : 280
+          const requiredFrames = 3
+          const requiredMs = contrast < 78 || res.needsReview || !specMatches ? 300 : 200
           const isSteadyLocked =
             steadyState.count >= requiredFrames && now - steadyState.firstTs >= requiredMs
 
@@ -392,7 +473,21 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
       streamRef.current?.getTracks().forEach((t) => t.stop())
       streamRef.current = null
     }
-  }, [mode])
+  }, [mode, selectedCameraId])
+
+  function switchCameraLens() {
+    if (cameraDevices.length <= 1) return
+    const curId = selectedCameraId || activeCameraId
+    const idx = cameraDevices.findIndex((d) => d.deviceId === curId)
+    const next = cameraDevices[(idx + 1) % cameraDevices.length]
+    if (!next) return
+    setSelectedCameraId(next.deviceId)
+    try {
+      localStorage.setItem(CAMERA_KEY, next.deviceId)
+    } catch {
+      // ignore
+    }
+  }
 
   async function toggleTorch() {
     const track = streamRef.current?.getVideoTracks()[0]
@@ -422,6 +517,11 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
             {bannerText || (mode === 'key' ? '扫描标准答案卡' : '连扫阅卷中')}
           </div>
           <div className="row" style={{ gap: 6 }}>
+            {cameraDevices.length > 1 && (
+              <button className="btn btn-sm" onClick={switchCameraLens} title="切换后置镜头/广角">
+                📷 镜头
+              </button>
+            )}
             {mode === 'grade' && onToggleVoice && (
               <button className="btn btn-sm" onClick={onToggleVoice}>
                 {voiceEnabled ? '🔊 语音' : '🔇 静音'}
@@ -440,6 +540,21 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
 
         <div className="scanner-bottombar">
           {lastToast && <div className="scanner-toast">{lastToast}</div>}
+          {!error && lowLight && torchSupported && !torchOn && !paused && !manualPause && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              style={{
+                background: '#f59e0b',
+                borderColor: '#f59e0b',
+                color: '#0f172a',
+                fontWeight: 700,
+              }}
+              onClick={toggleTorch}
+            >
+              💡 当前光线偏暗，点此开启补光灯
+            </button>
+          )}
           {error ? (
             <div className="card" style={{ color: '#0f172a' }}>
               <div style={{ fontWeight: 700, marginBottom: 6 }}>无法启动相机</div>
